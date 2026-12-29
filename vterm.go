@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"image/color"
+	"runtime"
 
 	"github.com/mattn/go-libvterm-wasm2go/internal/engine"
 )
@@ -55,6 +56,7 @@ const (
 // and may use the terminal.
 type VTerm struct {
 	mod    *engine.Module // nil once closed
+	calls  int            // running calls that call back
 	screen *Screen
 	cell   int32 // buffer for screen_get_cell
 }
@@ -65,10 +67,10 @@ func New(rows, cols int) *VTerm {
 	checkSize(rows, cols)
 	vt := &VTerm{}
 	vt.screen = &Screen{vt: vt}
-	vt.mod = engine.New(&host{screen: vt.screen}, wasi{})
-	vt.mod.X_initialize()
-	vt.mod.Xterm_new(int32(rows), int32(cols))
-	vt.cell = vt.mod.Xbuf_new(4 * cellWords)
+	vt.mod = engine.New(&host{screen: vt.screen})
+	vt.mod.Initialize()
+	vt.mod.TermNew(int32(rows), int32(cols))
+	vt.cell = vt.mod.BufNew(4 * cellWords)
 	return vt
 }
 
@@ -87,37 +89,59 @@ func (vt *VTerm) engine() *engine.Module {
 }
 
 func (vt *VTerm) memory(p int32) []byte {
-	return (*vt.mod.Xmemory().Slice())[uint32(p):]
+	return vt.mod.Memory()[uint32(p):]
 }
 
-// Close releases the terminal, which must not be used anymore.
+// enter returns the engine for a call that may call back, and what to do at
+// the end of it: if a callback closed the terminal, the memory the engine
+// runs in is released only then.
+func (vt *VTerm) enter() (m *engine.Module, leave func()) {
+	m = vt.engine()
+	vt.calls++
+	return m, func() {
+		vt.calls--
+		if vt.mod == nil && vt.calls == 0 {
+			m.ReleaseMemory()
+		}
+	}
+}
+
+// Close releases the terminal, which must not be used anymore. The memory of
+// a terminal that is not closed is released once the garbage collector finds
+// the terminal, which sees little of the memory.
 func (vt *VTerm) Close() error {
+	m := vt.mod
 	vt.mod = nil
+	if m != nil && vt.calls == 0 {
+		m.ReleaseMemory()
+	}
 	return nil
 }
 
 // Size returns the rows and columns.
 func (vt *VTerm) Size() (int, int) {
 	m := vt.engine()
-	return int(m.Xterm_rows()), int(m.Xterm_cols())
+	return int(m.TermRows()), int(m.TermCols())
 }
 
 // SetSize changes the size. It panics if the size is not positive or
 // unreasonably large.
 func (vt *VTerm) SetSize(rows, cols int) {
 	checkSize(rows, cols)
-	vt.engine().Xterm_set_size(int32(rows), int32(cols))
+	m, leave := vt.enter()
+	defer leave()
+	m.TermSetSize(int32(rows), int32(cols))
 }
 
 // KeyboardStartPaste starts a bracketed paste, if the program in the
 // terminal asked for it.
 func (vt *VTerm) KeyboardStartPaste() {
-	vt.engine().Xterm_start_paste()
+	vt.engine().TermStartPaste()
 }
 
 // KeyboardStopPaste ends a bracketed paste.
 func (vt *VTerm) KeyboardStopPaste() {
-	vt.engine().Xterm_end_paste()
+	vt.engine().TermEndPaste()
 }
 
 // ObtainState returns the state of the terminal.
@@ -136,9 +160,9 @@ func (vt *VTerm) Read(b []byte) (int, error) {
 	if n == 0 {
 		return 0, nil
 	}
-	p := vt.mod.Xbuf_new(int32(n))
-	defer vt.mod.Xbuf_free(p)
-	n = int(vt.mod.Xterm_read(p, int32(n)))
+	p := vt.mod.BufNew(int32(n))
+	defer vt.mod.BufFree(p)
+	n = int(vt.mod.TermRead(p, int32(n)))
 	return copy(b, vt.memory(p)[:n]), nil
 }
 
@@ -150,17 +174,18 @@ func (vt *VTerm) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	m := vt.mod // a callback may close the terminal
+	m, leave := vt.enter() // a callback may close the terminal
+	defer leave()
 	size := min(len(b), 64<<10)
-	p := m.Xbuf_new(int32(size))
-	defer m.Xbuf_free(p)
+	p := m.BufNew(int32(size))
+	defer m.BufFree(p)
 	written := 0
 	for written < len(b) {
 		if vt.mod == nil {
 			return written, ErrClosed
 		}
 		n := copy(vt.memory(p)[:size], b[written:])
-		m.Xterm_write(p, int32(n))
+		m.TermWrite(p, int32(n))
 		written += n
 	}
 	return written, nil
@@ -173,13 +198,13 @@ func (vt *VTerm) ObtainScreen() *Screen {
 
 // UTF8 reports whether the input is taken for UTF-8.
 func (vt *VTerm) UTF8() bool {
-	return vt.engine().Xterm_get_utf8() != 0
+	return vt.engine().TermGetUtf8() != 0
 }
 
 // SetUTF8 sets whether the input is UTF-8. It is not by default. Call
 // Screen.Reset after it.
 func (vt *VTerm) SetUTF8(b bool) {
-	vt.engine().Xterm_set_utf8(boolInt(b))
+	vt.engine().TermSetUtf8(boolInt(b))
 }
 
 func boolInt(b bool) int32 {
@@ -258,7 +283,9 @@ type Screen struct {
 
 // Flush calls the callbacks for the changes that were not reported yet.
 func (scr *Screen) Flush() error {
-	scr.vt.engine().Xscreen_flush()
+	m, leave := scr.vt.enter()
+	defer leave()
+	m.ScreenFlush()
 	return nil
 }
 
@@ -271,7 +298,9 @@ func (scr *Screen) GetCellAt(row, col int) (*ScreenCell, error) {
 func (scr *Screen) GetCell(pos *Pos) (*ScreenCell, error) {
 	vt := scr.vt
 	m := vt.engine()
-	if !scr.contains(pos) || m.Xscreen_get_cell(int32(pos.row), int32(pos.col), vt.cell) == 0 {
+	// The engine checks the position, as far as it fits.
+	if int(int32(pos.row)) != pos.row || int(int32(pos.col)) != pos.col ||
+		m.ScreenGetCell(int32(pos.row), int32(pos.col), vt.cell) == 0 {
 		return nil, errors.New("GetCell")
 	}
 	var cell ScreenCell
@@ -279,6 +308,7 @@ func (scr *Screen) GetCell(pos *Pos) (*ScreenCell, error) {
 	for i := range cell.w {
 		cell.w[i] = binary.LittleEndian.Uint32(mem[4*i:])
 	}
+	runtime.KeepAlive(m) // mem is not Go memory
 	return &cell, nil
 }
 
@@ -301,9 +331,9 @@ func (scr *Screen) GetChars(r *[]rune, rect *Rect) int {
 	}
 	// 6 characters for each cell, and the line ends
 	l := min(len(*r), (endRow-startRow)*((endCol-startCol)*cellChars+1))
-	p := m.Xbuf_new(int32(4 * l))
-	defer m.Xbuf_free(p)
-	n := int(uint32(m.Xscreen_get_chars(p, int32(l), int32(startRow), int32(endRow), int32(startCol), int32(endCol))))
+	p := m.BufNew(int32(4 * l))
+	defer m.BufFree(p)
+	n := int(uint32(m.ScreenGetChars(p, int32(l), int32(startRow), int32(endRow), int32(startCol), int32(endCol))))
 	n = min(n, l)
 	*r = make([]rune, n)
 	mem := scr.vt.memory(p)
@@ -316,19 +346,23 @@ func (scr *Screen) GetChars(r *[]rune, rect *Rect) int {
 // Reset clears the screen and resets the terminal. A hard reset is like
 // turning it on again.
 func (scr *Screen) Reset(hard bool) {
-	scr.vt.engine().Xscreen_reset(boolInt(hard))
+	m, leave := scr.vt.enter()
+	defer leave()
+	m.ScreenReset(boolInt(hard))
 }
 
 // EnableAltScreen lets programs switch to the alternate screen. It is off by
 // default, and cannot be turned off again.
 func (scr *Screen) EnableAltScreen(e bool) {
-	scr.vt.engine().Xscreen_enable_altscreen(boolInt(e))
+	m, leave := scr.vt.enter()
+	defer leave()
+	m.ScreenEnableAltscreen(boolInt(e))
 }
 
 // IsEOL reports whether all cells from pos to the end of the line are empty.
 func (scr *Screen) IsEOL(pos *Pos) bool {
 	m := scr.vt.engine()
-	return scr.contains(pos) && m.Xscreen_is_eol(int32(pos.row), int32(pos.col)) != 0
+	return scr.contains(pos) && m.ScreenIsEol(int32(pos.row), int32(pos.col)) != 0
 }
 
 // ScreenCell is a copy of a cell of the screen.
@@ -422,33 +456,33 @@ type State struct {
 // ConvertVTermColorToRGB returns the RGB value of a color, looking it up in
 // the palette if needed.
 func (s *State) ConvertVTermColorToRGB(col VTermColor) color.RGBA {
-	return (&VTermColor{uint32(s.vt.engine().Xstate_to_rgb(int32(col.v)))}).rgba()
+	return (&VTermColor{uint32(s.vt.engine().StateToRgb(int32(col.v)))}).rgba()
 }
 
 // SetDefaultColors sets the colors of text without any. Call Screen.Reset
 // after it.
 func (s *State) SetDefaultColors(fg, bg color.RGBA) {
-	s.vt.engine().Xstate_set_default_colors(int32(NewVTermColorRGB(fg).v), int32(NewVTermColorRGB(bg).v))
+	s.vt.engine().StateSetDefaultColors(int32(NewVTermColorRGB(fg).v), int32(NewVTermColorRGB(bg).v))
 }
 
 // GetDefaultColors returns the colors of text without any.
 func (s *State) GetDefaultColors() (fg, bg VTermColor) {
 	m := s.vt.engine()
-	return VTermColor{uint32(m.Xstate_get_default_color(0))}, VTermColor{uint32(m.Xstate_get_default_color(1))}
+	return VTermColor{uint32(m.StateGetDefaultColor(0))}, VTermColor{uint32(m.StateGetDefaultColor(1))}
 }
 
 // SetPaletteColor sets a color of the palette. index is between 0 and 15,
 // 0-7 are normal colors and 8-15 are bright colors.
 func (s *State) SetPaletteColor(index int, col VTermColor) {
 	checkIndex(index)
-	s.vt.engine().Xstate_set_palette_color(int32(index), int32(col.v))
+	s.vt.engine().StateSetPaletteColor(int32(index), int32(col.v))
 }
 
 // GetPaletteColor returns a color of the palette. index is between 0 and 15,
 // 0-7 are normal colors and 8-15 are bright colors.
 func (s *State) GetPaletteColor(index int) VTermColor {
 	checkIndex(index)
-	return VTermColor{uint32(s.vt.engine().Xstate_get_palette_color(int32(index)))}
+	return VTermColor{uint32(s.vt.engine().StateGetPaletteColor(int32(index)))}
 }
 
 func checkIndex(index int) {

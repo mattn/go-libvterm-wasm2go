@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"image/color"
 	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -264,6 +266,30 @@ func TestClose(t *testing.T) {
 		}
 	}()
 	vt.Size()
+}
+
+// The memory is released at Close, but not while the engine runs.
+func TestCloseReleases(t *testing.T) {
+	vt, screen := newTerm(t, 2, 10)
+	m := vt.mod
+	screen.OnBell = func() int {
+		vt.Close()
+		if len(m.Memory()) == 0 {
+			t.Error("released in a callback")
+		}
+		return 1
+	}
+	write(t, vt, "a\ab")
+	if len(m.Memory()) != 0 && runtime.GOOS == "linux" && strconv.IntSize == 64 {
+		t.Error("not released")
+	}
+}
+
+// Terminals that are not closed are left to the garbage collector.
+func TestNoClose(t *testing.T) {
+	for range 20000 {
+		New(2, 10)
+	}
 }
 
 func TestInvalidSize(t *testing.T) {
