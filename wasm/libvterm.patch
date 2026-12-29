@@ -1,0 +1,152 @@
+diff -ru a/src/parser.c b/src/parser.c
+--- a/src/parser.c
++++ b/src/parser.c
+@@ -224,6 +224,9 @@
+           vt->parser.v.csi.args[vt->parser.v.csi.argi] = 0;
+         vt->parser.v.csi.args[vt->parser.v.csi.argi] *= 10;
+         vt->parser.v.csi.args[vt->parser.v.csi.argi] += c - '0';
++        /* No screen is this large: adding to a position must not overflow */
++        if(vt->parser.v.csi.args[vt->parser.v.csi.argi] > (1L<<24))
++          vt->parser.v.csi.args[vt->parser.v.csi.argi] = 1L<<24;
+         break;
+       }
+       if(c == ':') {
+@@ -231,7 +234,9 @@
+         c = ';';
+       }
+       if(c == ';') {
+-        vt->parser.v.csi.argi++;
++        /* Too many arguments replace the last one */
++        if(vt->parser.v.csi.argi < CSI_ARGS_MAX-1)
++          vt->parser.v.csi.argi++;
+         vt->parser.v.csi.args[vt->parser.v.csi.argi] = CSI_ARG_MISSING;
+         break;
+       }
+@@ -266,6 +271,8 @@
+         else
+           vt->parser.v.osc.command *= 10;
+         vt->parser.v.osc.command += c - '0';
++        if(vt->parser.v.osc.command > (1<<24))
++          vt->parser.v.osc.command = 1<<24;
+         break;
+       }
+       if(c == ';') {
+@@ -377,7 +384,7 @@
+ 
+   if(string_start) {
+     size_t string_len = bytes + pos - string_start;
+-    if(vt->parser.in_esc)
++    if(vt->parser.in_esc && string_len > 0)
+       string_len -= 1;
+     string_fragment(vt, string_start, string_len, false);
+   }
+diff -ru a/src/screen.c b/src/screen.c
+--- a/src/screen.c
++++ b/src/screen.c
+@@ -186,7 +186,7 @@
+   if(i < VTERM_MAX_CHARS_PER_CELL)
+     cell->chars[i] = 0;
+ 
+-  for(int col = 1; col < info->width; col++)
++  for(int col = 1; col < info->width && pos.col + col < screen->cols; col++)
+     getcell(screen, pos.row, pos.col + col)->chars[0] = (uint32_t)-1;
+ 
+   VTermRect rect = {
+@@ -659,10 +659,12 @@
+       new_cursor.col = new_cols-1;
+   }
+ 
+-  /* We really expect the cursor position to be set by now */
++  /* The cursor may be in a line that did not fit: keep it on the screen */
+   if(active && (new_cursor.row == -1 || new_cursor.col == -1)) {
+-    fprintf(stderr, "screen_resize failed to update cursor position\n");
+-    abort();
++    new_cursor.row = 0;
++    new_cursor.col = old_cursor.col;
++    if(new_cursor.col >= new_cols)
++      new_cursor.col = new_cols-1;
+   }
+ 
+   if(old_row >= 0 && bufidx == BUFIDX_PRIMARY) {
+diff -ru a/src/state.c b/src/state.c
+--- a/src/state.c
++++ b/src/state.c
+@@ -367,7 +367,9 @@
+         abort();
+       }
+ #endif
+-      width += this_width;
++      /* C1 controls in UTF-8 have a width of -1: do not move backwards */
++      if(this_width > 0)
++        width += this_width;
+     }
+ 
+     while(i < npoints && vterm_unicode_is_combining(codepoints[i]))
+@@ -577,6 +579,11 @@
+     VTermPos oldpos = state->pos;
+ 
+     state->pos = state->saved.pos;
++    /* The screen may be smaller now */
++    if(state->pos.row >= state->rows)
++      state->pos.row = state->rows-1;
++    if(state->pos.col >= state->cols)
++      state->pos.col = state->cols-1;
+ 
+     settermprop_bool(state, VTERM_PROP_CURSORVISIBLE, state->saved.mode.cursor_visible);
+     settermprop_bool(state, VTERM_PROP_CURSORBLINK,   state->saved.mode.cursor_blink);
+@@ -1234,7 +1241,7 @@
+     count = CSI_ARG_COUNT(args[0]);
+     col = state->pos.col + count;
+     UBOUND(col, row_width);
+-    while (state->pos.col < col) {
++    while (state->combine_width > 0 && state->pos.col < col) {
+       putglyph(state, state->combine_chars, state->combine_width, state->pos);
+       state->pos.col += state->combine_width;
+     }
+@@ -1826,7 +1833,7 @@
+   if(!frag.final)
+     return;
+ 
+-  switch(tmp[0] | tmp[1]<<8 | tmp[2]<<16) {
++  switch((uint8_t)tmp[0] | (uint8_t)tmp[1]<<8 | (uint8_t)tmp[2]<<16) {
+     case 'm': {
+       // Query SGR
+       long args[20];
+@@ -1871,7 +1878,7 @@
+ 
+     case ' '|('q'<<8): {
+       // Query DECSCUSR
+-      int reply;
++      int reply = 2;
+       switch(state->mode.cursor_shape) {
+         case VTERM_PROP_CURSORSHAPE_BLOCK:     reply = 2; break;
+         case VTERM_PROP_CURSORSHAPE_UNDERLINE: reply = 4; break;
+@@ -1984,6 +1991,16 @@
+   if(state->scrollregion_right > -1)
+     UBOUND(state->scrollregion_right, state->cols);
+ 
++  /* Nothing may be left of the region: do not scroll a negative size */
++  if(state->scrollregion_top >= SCROLLREGION_BOTTOM(state)) {
++    state->scrollregion_top    = 0;
++    state->scrollregion_bottom = -1;
++  }
++  if(state->scrollregion_left >= (state->scrollregion_right > -1 ? state->scrollregion_right : state->cols)) {
++    state->scrollregion_left  = 0;
++    state->scrollregion_right = -1;
++  }
++
+   VTermStateFields fields = {
+     .pos       = state->pos,
+     .lineinfos = { [0] = state->lineinfos[0], [1] = state->lineinfos[1] },
+diff -ru a/src/vterm_internal.h b/src/vterm_internal.h
+--- a/src/vterm_internal.h
++++ b/src/vterm_internal.h
+@@ -86,7 +86,7 @@
+ 
+   /* lineinfo will == lineinfos[0] or lineinfos[1], depending on altscreen */
+   VTermLineInfo *lineinfo;
+-#define ROWWIDTH(state,row) ((state)->lineinfo[(row)].doublewidth ? ((state)->cols / 2) : (state)->cols)
++#define ROWWIDTH(state,row) ((state)->lineinfo[(row)].doublewidth ? ((state)->cols > 1 ? (state)->cols / 2 : 1) : (state)->cols)
+ #define THISROWWIDTH(state) ROWWIDTH(state, (state)->pos.row)
+ 
+   /* Mouse state */

@@ -1,0 +1,69 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, go: '1.24'}
+          - {os: ubuntu-latest, go: stable}
+          - {os: macos-latest, go: stable}
+          - {os: windows-latest, go: stable}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - run: go vet . ./_example/color
+      - run: go test -v .
+        env:
+          CGO_ENABLED: 0
+      - if: runner.os == 'Linux'
+        run: go test -race .
+      - if: runner.os == 'Linux'
+        run: go test .
+        env:
+          CGO_ENABLED: 0
+          GOARCH: 386
+      - if: runner.os == 'Linux'
+        run: go test -run '^$' -fuzz FuzzWrite -fuzztime 30s .
+
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Cross-compile
+        run: |
+          for t in linux/arm linux/arm64 linux/riscv64 linux/s390x windows/386 windows/arm64 darwin/amd64 freebsd/amd64 js/wasm; do
+            echo "$t"
+            GOOS=${t%/*} GOARCH=${t#*/} go build . ./_example/color
+          done
+
+  # internal/engine must be what wasm/build.sh and wasm2go make.
+  engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - run: make engine
+      - run: git diff --exit-code --stat
