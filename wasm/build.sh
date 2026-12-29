@@ -30,9 +30,14 @@ rm -rf "$V"
 tar xzf "$B/$T" -C "$B"
 patch -s -p1 -d "$V" < "$ROOT/wasm/libvterm.patch"
 
+WRAP=
+for f in clock_time_get fd_close fd_seek fd_write; do
+	WRAP="$WRAP -Wl,--wrap=__wasi_$f"
+done
+
 # -ffile-prefix-map: the output must not depend on the directory.
 "$W/bin/clang" --target=wasm32-wasip1 -mexec-model=reactor -std=c99 -O2 -Wall \
 	-ffile-prefix-map="$ROOT/=" -I"$V/include" \
 	-o "$B/vterm.wasm" "$V"/src/*.c "$ROOT/wasm/glue.c" \
-	-Wl,--strip-debug -Wl,-z,stack-size=65536
+	$WRAP -Wl,--strip-debug -Wl,-z,stack-size=65536
 ls -l "$B/vterm.wasm"

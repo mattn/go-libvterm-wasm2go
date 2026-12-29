@@ -4,7 +4,7 @@
 emulator library, in pure Go. No cgo, no libvterm to install.
 
 libvterm is compiled to WebAssembly with wasi-sdk and then translated to Go
-by [wasm2go](https://github.com/ncruces/wasm2go). No wasm runtime is
+by [wasm2go](https://github.com/goccy/wasm2go). No wasm runtime is
 involved at run time: the engine is ordinary Go code, so `CGO_ENABLED=0`
 builds and cross-compiles work. There are no dependencies outside the
 standard library.
@@ -41,6 +41,8 @@ screen to be told about changes. They may read the screen.
 
 Each terminal has an engine and memory of its own. Different terminals can
 run at the same time, but use one terminal from one goroutine at a time.
+`Close` a terminal you are done with: the garbage collector does not see how
+large its memory is.
 
 ## Differences from go-libvterm
 
@@ -69,9 +71,10 @@ with a resize. `wasm/libvterm.patch` fixes what was found:
 - an escape sequence that is split between two writes
 - numbers that overflow
 
-Vim has fixed most of these in its copy of libvterm, too. A bug that is left
-can not reach the memory of the Go program: the engine has only its own, and
-accesses outside of it panic.
+Vim has fixed most of these in its copy of libvterm, too. On 64-bit Linux and
+macOS, a bug that is left can not reach the memory of the Go program: the
+engine has only its own, and accesses outside of it panic. On other systems
+nothing stops them, as with cgo.
 
 ## Performance
 
@@ -79,12 +82,12 @@ Linux amd64, Ryzen 7 7735HS, a terminal of 25x80:
 
 | | go-libvterm (cgo) | go-libvterm-wasm2go |
 |---|---|---|
-| Write, 5.8 KB of colored text | 0.88 ms | 0.65 ms |
-| GetCellAt | 92 ns | 181 ns |
-| New | 5 µs | 183 µs |
+| Write, 5.8 KB of colored text | 0.84 ms | 0.48 ms |
+| GetCellAt | 96 ns | 164 ns |
+| New | 5 µs | 127 µs |
 
 `Write` is faster because the callbacks do not cross cgo. A terminal takes
-about 350 KB.
+about 100 KB.
 
 ## Building the engine
 

@@ -179,3 +179,28 @@ uint32_t EXPORT(state_get_palette_color)(int index)
   vterm_state_get_palette_color(state, index, &c);
   return pack(&c);
 }
+
+// What wasi-libc needs for stderr, which libvterm does not write to. With
+// these no WASI is imported, and wasm2go does not add its WASI runtime.
+// build.sh links them with --wrap.
+#include <wasi/api.h>
+
+__wasi_errno_t __wrap___wasi_clock_time_get(__wasi_clockid_t id, __wasi_timestamp_t precision, __wasi_timestamp_t *t)
+{
+  return __WASI_ERRNO_NOSYS;
+}
+
+__wasi_errno_t __wrap___wasi_fd_close(__wasi_fd_t fd)
+{
+  return __WASI_ERRNO_NOSYS;
+}
+
+__wasi_errno_t __wrap___wasi_fd_seek(__wasi_fd_t fd, __wasi_filedelta_t offset, __wasi_whence_t whence, __wasi_filesize_t *pos)
+{
+  return __WASI_ERRNO_NOSYS;
+}
+
+__wasi_errno_t __wrap___wasi_fd_write(__wasi_fd_t fd, const __wasi_ciovec_t *iovs, size_t n, __wasi_size_t *written)
+{
+  return __WASI_ERRNO_NOSYS;
+}
